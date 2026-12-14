@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.rateLimit
 import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -24,6 +25,12 @@ import java.util.concurrent.TimeUnit
 private const val MANGAX_URL = "http://192.168.10.52:8795/t"
 private const val MANGAX_TX_URL = "http://192.168.10.52:8795/tx"
 private const val MANGAX_HEADER = "X-Mangax"
+private const val MANGAX_STATUS_URL = "http://192.168.10.52:8795/status"
+
+// Page image URLs get this fragment when the page list was built with mangax reachable. The app keys its
+// image cache on the full URL, so translated pages and raw (away-from-home) pages never share a cache
+// entry; the fragment is never sent over the wire.
+private const val MX_FRAGMENT = "mx"
 
 @Source
 abstract class RawOtaku : MangaReader() {
@@ -37,29 +44,35 @@ abstract class RawOtaku : MangaReader() {
     private fun translateImage(chain: Interceptor.Chain): Response {
         val request = chain.request()
         if (request.header(MANGAX_HEADER) == null) return chain.proceed(request)
+        val translatedMode = request.url.fragment == MX_FRAGMENT
         val raw = chain.proceed(request.newBuilder().removeHeader(MANGAX_HEADER).build())
-        if (!raw.isSuccessful) return raw
+        if (!raw.isSuccessful || !translatedMode) return raw
         val type = raw.body.contentType()
         val bytes = raw.body.bytes()
         val proxied = Request.Builder()
             .url(
                 MANGAX_URL.toHttpUrl().newBuilder()
-                    .addQueryParameter("url", request.url.toString())
+                    .addQueryParameter("url", request.url.newBuilder().fragment(null).build().toString())
                     .addQueryParameter("force", "1")
                     .build(),
             )
             .post(bytes.toRequestBody(type))
             .build()
-        try {
-            val response = chain
+        val response = try {
+            chain
                 .withConnectTimeout(3, TimeUnit.SECONDS)
                 .withReadTimeout(180, TimeUnit.SECONDS)
                 .proceed(proxied)
-            if (response.isSuccessful) return response
-            response.close()
         } catch (_: IOException) {
+            // mangax went away mid-chapter (left home): show the raw page. It lands under the "#mx" cache
+            // key, which only happens in this rare case; clearing the chapter cache fixes it.
+            return raw.newBuilder().body(bytes.toResponseBody(type)).build()
         }
-        return raw.newBuilder().body(bytes.toResponseBody(type)).build()
+        if (response.isSuccessful && response.header("X-Mangax-Result") != "failed") return response
+        response.close()
+        // Reachable but translation failed: error out instead of returning the raw page, so the
+        // untranslated image is not cached as the translated one. The reader shows a retry button.
+        throw IOException("mangax 翻译失败，点重试")
     }
 
     override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
@@ -71,6 +84,20 @@ abstract class RawOtaku : MangaReader() {
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .build()
+    }
+
+    private fun mangaxReachable(): Boolean = try {
+        txClient.newBuilder().connectTimeout(1500, TimeUnit.MILLISECONDS).readTimeout(3, TimeUnit.SECONDS).build()
+            .newCall(Request.Builder().url(MANGAX_STATUS_URL).build())
+            .execute().use { it.isSuccessful }
+    } catch (_: IOException) {
+        false
+    }
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val pages = super.getPageList(chapter)
+        if (!mangaxReachable()) return pages
+        return pages.map { p -> Page(p.index, imageUrl = p.imageUrl?.let { "$it#$MX_FRAGMENT" }) }
     }
 
     // Synopsis is sent to mangax /tx (cached server-side by text hash). Off the home LAN, or on any
