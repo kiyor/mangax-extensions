@@ -7,7 +7,15 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.rateLimit
 import keiyoushi.source.model.Page
 import keiyoushi.source.model.SChapter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import org.jsoup.Jsoup
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -26,6 +34,7 @@ private const val MANGAX_URL = "http://192.168.10.52:8795/t"
 private const val MANGAX_TX_URL = "http://192.168.10.52:8795/tx"
 private const val MANGAX_HEADER = "X-Mangax"
 private const val MANGAX_STATUS_URL = "http://192.168.10.52:8795/status"
+private const val MANGAX_CHAPTER_URL = "http://192.168.10.52:8795/chapter"
 
 // Page image URLs get this fragment when the page list was built with mangax reachable. The app keys its
 // image cache on the full URL, so translated pages and raw (away-from-home) pages never share a cache
@@ -97,7 +106,52 @@ abstract class RawOtaku : MangaReader() {
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val pages = super.getPageList(chapter)
         if (!mangaxReachable()) return pages
+        reportChapter(chapter, pages)
         return pages.map { p -> Page(p.index, imageUrl = p.imageUrl?.let { "$it#$MX_FRAGMENT" }) }
+    }
+
+    private val bgScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+
+    // Tell mangax the whole chapter (and the next one) so it translates ahead in the background; the
+    // reader then mostly hits its cache. Fire-and-forget: any failure here only loses the prefetch.
+    private fun reportChapter(chapter: SChapter, pages: List<Page>) {
+        val chapterUrl = baseUrl + chapter.url.substringBeforeLast('#')
+        val chapterId = chapter.url.substringAfterLast('#', "")
+        bgScope.launch {
+            val next: JsonObject? = runCatching { nextChapter(chapterUrl, chapterId) }.getOrNull()
+            val body = JsonObject(
+                buildMap {
+                    put("chapter", JsonPrimitive(chapterUrl))
+                    put("referer", JsonPrimitive("$baseUrl/"))
+                    put("pages", JsonArray(pages.mapNotNull { it.imageUrl?.let(::JsonPrimitive) }))
+                    if (next != null) put("next", next)
+                },
+            )
+            runCatching {
+                txClient.newCall(
+                    Request.Builder()
+                        .url(MANGAX_CHAPTER_URL)
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build(),
+                ).execute().close()
+            }
+        }
+    }
+
+    private suspend fun nextChapter(chapterUrl: String, chapterId: String): JsonObject? {
+        if (chapterId.isEmpty()) return null
+        val html = client.newCall(Request.Builder().url(chapterUrl).headers(headers).build()).execute()
+            .use { it.body.string() }
+        // Reader page lists all chapters newest-first; the next chapter is the item just above this one.
+        val items = Jsoup.parse(html, chapterUrl).select("#ja-chapters li.chapter-item")
+        val idx = items.indexOfFirst { it.attr("data-id") == chapterId }
+        if (idx <= 0) return null
+        val item = items[idx - 1]
+        val href = item.selectFirst("a")?.absUrl("href")?.takeIf { it.startsWith(baseUrl) } ?: return null
+        val nextChapter = SChapter.create().apply { url = href.removePrefix(baseUrl) + "#" + item.attr("data-id") }
+        val nextPages = super.getPageList(nextChapter).mapNotNull { it.imageUrl?.let(::JsonPrimitive) }
+        if (nextPages.isEmpty()) return null
+        return JsonObject(mapOf("chapter" to JsonPrimitive(href), "pages" to JsonArray(nextPages)))
     }
 
     // Synopsis is sent to mangax /tx (cached server-side by text hash). Off the home LAN, or on any
