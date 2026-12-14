@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Raw Otaku 中文"
-    versionCode = 1
+    versionCode = 2
     contentWarning = ContentWarning.MIXED
     theme = "mangareader"
 

@@ -12,7 +12,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -25,19 +27,24 @@ abstract class RawOtaku : MangaReader() {
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(2)
         .addInterceptor(::translateImage)
 
-    // Pages go through the home mangax proxy (OCR + LLM translation); off the home LAN it is
-    // unreachable, so fall back to the raw image instead of failing the page.
+    // The app fetches the raw page itself (so Cloudflare is handled by its own interceptor/cookies),
+    // then posts the bytes to the home mangax proxy (OCR + LLM translation). Off the home LAN
+    // mangax is unreachable, so the raw image is returned instead of failing the page.
     private fun translateImage(chain: Interceptor.Chain): Response {
         val request = chain.request()
         if (request.header(MANGAX_HEADER) == null) return chain.proceed(request)
-        val original = request.newBuilder().removeHeader(MANGAX_HEADER).build()
-        val proxied = original.newBuilder()
+        val raw = chain.proceed(request.newBuilder().removeHeader(MANGAX_HEADER).build())
+        if (!raw.isSuccessful) return raw
+        val type = raw.body.contentType()
+        val bytes = raw.body.bytes()
+        val proxied = Request.Builder()
             .url(
                 MANGAX_URL.toHttpUrl().newBuilder()
-                    .addQueryParameter("url", original.url.toString())
+                    .addQueryParameter("url", request.url.toString())
                     .addQueryParameter("force", "1")
                     .build(),
             )
+            .post(bytes.toRequestBody(type))
             .build()
         try {
             val response = chain
@@ -48,7 +55,7 @@ abstract class RawOtaku : MangaReader() {
             response.close()
         } catch (_: IOException) {
         }
-        return chain.proceed(original)
+        return raw.newBuilder().body(bytes.toResponseBody(type)).build()
     }
 
     override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
