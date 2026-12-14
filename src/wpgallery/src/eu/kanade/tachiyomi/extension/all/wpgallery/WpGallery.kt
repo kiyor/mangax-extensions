@@ -37,7 +37,13 @@ class Rendered(val rendered: String = "")
 class FeaturedMedia(@SerialName("source_url") val sourceUrl: String? = null)
 
 @Serializable
-class Embedded(@SerialName("wp:featuredmedia") val featured: List<FeaturedMedia> = emptyList())
+class Embedded(
+    @SerialName("wp:featuredmedia") val featured: List<FeaturedMedia> = emptyList(),
+    @SerialName("wp:term") val terms: List<List<WpTerm>> = emptyList(),
+)
+
+@Serializable
+class WpTerm(val id: Long = 0, val name: String = "", val taxonomy: String = "")
 
 @Serializable
 class WpPost(
@@ -124,7 +130,7 @@ abstract class WpGallery : KeiSource() {
         val url = "$api/posts".toHttpUrl().newBuilder()
             .addEncodedQueryParameter("slug", slugs.joinToString(","))
             .addQueryParameter("per_page", "100")
-            .addQueryParameter("_embed", "wp:featuredmedia")
+            .addQueryParameter("_embed", "wp:featuredmedia,wp:term")
             .addQueryParameter("_fields", "id,slug,date,link,title,_links,_embedded")
             .build()
         val bySlug = client.get(url, Fetch.XHR).parseAs<List<WpPost>>().associateBy { it.slug.lowercase() }
@@ -136,9 +142,17 @@ abstract class WpGallery : KeiSource() {
         val url = "$api/posts".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
             .addQueryParameter("per_page", PER_PAGE.toString())
-            .addQueryParameter("_embed", "wp:featuredmedia")
+            .addQueryParameter("_embed", "wp:featuredmedia,wp:term")
             .addQueryParameter("_fields", "id,date,link,title,_links,_embedded")
-        if (query.isNotBlank()) url.addQueryParameter("search", query.trim())
+        if (query.isNotBlank()) {
+            // Tapping a tag in the app searches for its exact name; turn that into a real tag/category filter.
+            val term = findTerm("tags", query) ?: findTerm("categories", query)
+            when {
+                term == null -> url.addQueryParameter("search", query.trim())
+                term.first == "tags" -> url.addQueryParameter("tags", term.second.toString())
+                else -> url.addQueryParameter("categories", term.second.toString())
+            }
+        }
         // post-views-counter hooks WP_Query, so the REST API accepts its orderby.
         if (r != null) url.addQueryParameter("orderby", "post_views").addQueryParameter("order", "desc")
         filters.firstInstanceOrNull<CategoryFilter>()?.selected?.let { url.addQueryParameter("categories", it.toString()) }
@@ -150,10 +164,24 @@ abstract class WpGallery : KeiSource() {
         return MangasPage(posts.map(::toManga), page < totalPages)
     }
 
+    private suspend fun findTerm(taxonomy: String, query: String): Pair<String, Long>? {
+        val q = query.trim()
+        val url = "$api/$taxonomy".toHttpUrl().newBuilder()
+            .addQueryParameter("search", q)
+            .addQueryParameter("per_page", "20")
+            .addQueryParameter("_fields", "id,name")
+            .build()
+        val terms = runCatching { client.get(url, Fetch.XHR).parseAs<List<WpTerm>>() }.getOrDefault(emptyList())
+        return terms.firstOrNull { Jsoup.parse(it.name).text().equals(q, ignoreCase = true) }?.let { taxonomy to it.id }
+    }
+
     private fun toManga(post: WpPost) = SManga.create().apply {
         url = "/?p=${post.id}"
         title = Jsoup.parse(post.title.rendered).text()
         thumbnailUrl = post.embedded?.featured?.firstOrNull()?.sourceUrl?.let(::fixImageUrl)
+        genres = post.embedded?.terms.orEmpty().flatten()
+            .filter { it.taxonomy == "category" || it.taxonomy == "post_tag" }
+            .map { Jsoup.parse(it.name).text() }.filter { it.isNotBlank() }.distinct()
         description = title
         updateStrategy = keiyoushi.source.model.UpdateStrategy.ONLY_FETCH_ONCE
         status = SManga.Status.COMPLETED

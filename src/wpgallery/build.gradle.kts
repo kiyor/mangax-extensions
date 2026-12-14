@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "写真合集"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.NSFW
 
     source {

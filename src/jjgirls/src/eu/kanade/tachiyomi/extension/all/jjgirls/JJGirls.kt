@@ -56,6 +56,9 @@ abstract class JJGirls : KeiSource() {
                     .filterNot { it.isNullOrBlank() }.joinToString(" · ")
                 thumbnailUrl = a.selectFirst("img")?.absUrl("src")?.takeIf { it.isNotBlank() } ?: "$baseUrl/thumbs/160222/$id.jpg"
                 author = model
+                // Tapping a tag in the app runs a search with its text; search here is by model, so the model goes first.
+                genres = listOfNotNull(model, segs.getOrNull(segs.size - 3)?.takeIf { segs.size >= 4 }, segs.firstOrNull()?.takeIf { segs.size >= 4 })
+                    .filter { it.isNotBlank() }.distinct()
                 status = SManga.Status.COMPLETED
                 updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
                 initialized = true
