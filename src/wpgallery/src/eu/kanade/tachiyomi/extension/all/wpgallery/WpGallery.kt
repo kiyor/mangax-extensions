@@ -42,6 +42,7 @@ class Embedded(@SerialName("wp:featuredmedia") val featured: List<FeaturedMedia>
 @Serializable
 class WpPost(
     val id: Long,
+    val slug: String = "",
     val date: String = "",
     val link: String = "",
     val title: Rendered = Rendered(),
@@ -58,29 +59,88 @@ class CategoryFilter(private val cats: List<WpCategory>) :
 }
 
 /**
+ * A site's "most viewed" listing. [rest] rankings are a REST orderby (they combine with search/category);
+ * the others are theme pages scraped for post links, then resolved through the REST API by slug.
+ */
+class Ranking(val label: String, val path: String = "", val selector: String = "", val paged: Boolean = false, val rest: Boolean = false)
+
+class SortFilter(rankings: List<Ranking>) :
+    Filter.Select<String>("排序", (listOf("最新") + rankings.map { it.label }).toTypedArray())
+
+/**
  * Photo-set sites built on WordPress. Each post is one "manga" with a single chapter holding every photo.
  * Listing, search and category filtering all go through the stock /wp-json/wp/v2 REST API.
  */
 @Source
 abstract class WpGallery : KeiSource() {
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(4)
+    // files.everiaclub.com hotlink-protects by Referer: anything but everiaclub.com gets a 1000x1000 placeholder.
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(4).addInterceptor { chain ->
+        val req = chain.request()
+        if (req.url.host == "files.everiaclub.com") {
+            chain.proceed(req.newBuilder().header("Referer", "https://everiaclub.com/").build())
+        } else {
+            chain.proceed(req)
+        }
+    }
 
     override fun Headers.Builder.configureHeaders(): Headers.Builder = add("Referer", "$baseUrl/")
 
     private val api get() = "$baseUrl/wp-json/wp/v2"
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
+    private val rankings: List<Ranking> by lazy {
+        when (baseUrl.toHttpUrl().host) {
+            "hotgirl.asia" -> listOf("week", "month", "year").map { p ->
+                Ranking(mapOf("week" to "本周热门", "month" to "本月热门", "year" to "年度热门")[p]!!, "/top-$p-viewed/page/%d/", ".ml-item > a[href]", paged = true)
+            }
+            "xiuren.biz" -> listOf(
+                Ranking("最热", "/most_popular/", "h3.jeg_post_title a"),
+                Ranking("本月热门", "/popular-this-month/", "h3.jeg_post_title a"),
+            )
+            "nudebird.biz" -> listOf(Ranking("浏览最多", rest = true))
+            else -> emptyList()
+        }
+    }
 
-    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
+    override suspend fun getPopularMangaList(page: Int): MangasPage =
+        rankings.firstOrNull()?.let { rankingList(it, page, "", FilterList()) } ?: getLatestMangaList(page)
+
+    override suspend fun getLatestMangaList(page: Int): MangasPage = restList(page, "", FilterList(), null)
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val sort = filters.firstInstanceOrNull<SortFilter>()?.state ?: 0
+        val ranking = rankings.getOrNull(sort - 1) ?: return restList(page, query, filters, null)
+        return rankingList(ranking, page, query, filters)
+    }
+
+    private suspend fun rankingList(r: Ranking, page: Int, query: String, filters: FilterList): MangasPage {
+        if (r.rest) return restList(page, query, filters, r)
+        if (!r.paged && page > 1) return MangasPage(emptyList(), false)
+        val doc = client.get(baseUrl + r.path.replace("%d", page.toString()), Fetch.DOCUMENT).asJsoup()
+        // Links keep WordPress' own percent-encoded slugs, which is exactly what the REST slug filter matches.
+        val slugs = doc.select(r.selector).map { it.attr("href").trimEnd('/').substringAfterLast('/') }
+            .filter { it.isNotBlank() }.distinct()
+        if (slugs.isEmpty()) return MangasPage(emptyList(), false)
+        val url = "$api/posts".toHttpUrl().newBuilder()
+            .addEncodedQueryParameter("slug", slugs.joinToString(","))
+            .addQueryParameter("per_page", "100")
+            .addQueryParameter("_embed", "wp:featuredmedia")
+            .addQueryParameter("_fields", "id,slug,date,link,title,_links,_embedded")
+            .build()
+        val bySlug = client.get(url, Fetch.XHR).parseAs<List<WpPost>>().associateBy { it.slug.lowercase() }
+        val mangas = slugs.mapNotNull { bySlug[it.lowercase()] }.map(::toManga)
+        return MangasPage(mangas, r.paged && slugs.size >= 20)
+    }
+
+    private suspend fun restList(page: Int, query: String, filters: FilterList, r: Ranking?): MangasPage {
         val url = "$api/posts".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
             .addQueryParameter("per_page", PER_PAGE.toString())
             .addQueryParameter("_embed", "wp:featuredmedia")
             .addQueryParameter("_fields", "id,date,link,title,_links,_embedded")
         if (query.isNotBlank()) url.addQueryParameter("search", query.trim())
+        // post-views-counter hooks WP_Query, so the REST API accepts its orderby.
+        if (r != null) url.addQueryParameter("orderby", "post_views").addQueryParameter("order", "desc")
         filters.firstInstanceOrNull<CategoryFilter>()?.selected?.let { url.addQueryParameter("categories", it.toString()) }
         // WordPress answers 400 rest_post_invalid_page_number past the last page.
         val response = client.get(url.build(), Fetch.XHR, ensureSuccess = false)
@@ -151,10 +211,11 @@ abstract class WpGallery : KeiSource() {
             .toJsonElement()
 
     override fun getFilterList(data: JsonElement?): FilterList {
-        val cats = data?.let { runCatching { it.parseAs<List<WpCategory>>() }.getOrNull() } ?: return FilterList(
-            Filter.Header("点「重置」加载分类"),
-        )
-        return FilterList(Filter.Header("搜索时分类同样生效"), CategoryFilter(cats))
+        val sort = if (rankings.isEmpty()) emptyList() else listOf(SortFilter(rankings))
+        val note = if (rankings.any { !it.rest }) listOf(Filter.Header("热门榜单是站点的排行页，不跟搜索和分类叠加")) else emptyList()
+        val cats = data?.let { runCatching { it.parseAs<List<WpCategory>>() }.getOrNull() }
+            ?: return FilterList(sort + note + Filter.Header("点「重置」加载分类"))
+        return FilterList(sort + note + CategoryFilter(cats))
     }
 
     companion object {
