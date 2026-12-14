@@ -12,13 +12,17 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.jsoup.nodes.Document
+import keiyoushi.source.model.SManga
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 private const val MANGAX_URL = "http://192.168.10.52:8795/t"
+private const val MANGAX_TX_URL = "http://192.168.10.52:8795/tx"
 private const val MANGAX_HEADER = "X-Mangax"
 
 @Source
@@ -61,6 +65,33 @@ abstract class RawOtaku : MangaReader() {
     override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
         .header(MANGAX_HEADER, "1")
         .build()
+
+    private val txClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Synopsis is sent to mangax /tx (cached server-side by text hash). Off the home LAN, or on any
+    // error, the original Japanese description is kept.
+    override fun parseMangaDetails(document: Document, manga: SManga) {
+        super.parseMangaDetails(document, manga)
+        val orig = manga.description?.takeIf { it.isNotBlank() } ?: return
+        val zh = try {
+            txClient.newCall(
+                Request.Builder()
+                    .url(MANGAX_TX_URL)
+                    .post(orig.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                    .build(),
+            ).execute().use { if (it.isSuccessful) it.body.string().trim() else null }
+        } catch (_: IOException) {
+            null
+        }
+        if (!zh.isNullOrEmpty() && zh != orig) {
+            manga.description = "$zh\n\n—— 原文 ——\n$orig"
+        }
+    }
 
     override fun addPage(page: Int, builder: HttpUrl.Builder) {
         builder.addQueryParameter("p", page.toString())
