@@ -118,11 +118,19 @@ abstract class RawOtaku : MangaReader() {
         val chapterUrl = baseUrl + chapter.url.substringBeforeLast('#')
         val chapterId = chapter.url.substringAfterLast('#', "")
         bgScope.launch {
-            val next: JsonObject? = runCatching { nextChapter(chapterUrl, chapterId) }.getOrNull()
+            val doc = runCatching {
+                val html = client.newCall(Request.Builder().url(chapterUrl).headers(headers).build()).execute()
+                    .use { it.body.string() }
+                Jsoup.parse(html, chapterUrl)
+            }.getOrNull()
+            val manga = doc?.selectFirst("h2.manga-name")?.text()?.trim().orEmpty()
+            val next: JsonObject? = doc?.let { runCatching { nextChapter(it, chapterId) }.getOrNull() }
             val body = JsonObject(
                 buildMap {
                     put("chapter", JsonPrimitive(chapterUrl))
                     put("referer", JsonPrimitive("$baseUrl/"))
+                    put("manga", JsonPrimitive(manga))
+                    put("name", JsonPrimitive(chapter.name))
                     put("pages", JsonArray(pages.mapNotNull { it.imageUrl?.let(::JsonPrimitive) }))
                     if (next != null) put("next", next)
                 },
@@ -138,12 +146,10 @@ abstract class RawOtaku : MangaReader() {
         }
     }
 
-    private suspend fun nextChapter(chapterUrl: String, chapterId: String): JsonObject? {
+    private suspend fun nextChapter(doc: org.jsoup.nodes.Document, chapterId: String): JsonObject? {
         if (chapterId.isEmpty()) return null
-        val html = client.newCall(Request.Builder().url(chapterUrl).headers(headers).build()).execute()
-            .use { it.body.string() }
         // Reader page lists all chapters newest-first; the next chapter is the item just above this one.
-        val items = Jsoup.parse(html, chapterUrl).select("#ja-chapters li.chapter-item")
+        val items = doc.select("#ja-chapters li.chapter-item")
         val idx = items.indexOfFirst { it.attr("data-id") == chapterId }
         if (idx <= 0) return null
         val item = items[idx - 1]
@@ -151,7 +157,8 @@ abstract class RawOtaku : MangaReader() {
         val nextChapter = SChapter.create().apply { url = href.removePrefix(baseUrl) + "#" + item.attr("data-id") }
         val nextPages = super.getPageList(nextChapter).mapNotNull { it.imageUrl?.let(::JsonPrimitive) }
         if (nextPages.isEmpty()) return null
-        return JsonObject(mapOf("chapter" to JsonPrimitive(href), "pages" to JsonArray(nextPages)))
+        val name = item.selectFirst(".name")?.text() ?: ""
+        return JsonObject(mapOf("chapter" to JsonPrimitive(href), "name" to JsonPrimitive(name), "pages" to JsonArray(nextPages)))
     }
 
     // Synopsis is sent to mangax /tx (cached server-side by text hash). Off the home LAN, or on any
