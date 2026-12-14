@@ -1,4 +1,4 @@
-package eu.kanade.tachiyomi.extension.ja.jjgirls
+package eu.kanade.tachiyomi.extension.all.jjgirls
 
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source

@@ -10,7 +10,7 @@ keiyoushi {
     contentWarning = ContentWarning.NSFW
 
     source {
-        lang = "ja"
+        lang = "all"
         baseUrl = "https://jjgirls.com"
     }
 }
