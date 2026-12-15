@@ -26,26 +26,33 @@ import java.util.concurrent.ConcurrentHashMap
 
 class MinRatingFilter : Filter.Select<String>("最低评分", arrayOf("3 星", "4 星", "5 星"))
 
-/** 尺度三档。EH 只有 non-nude / nudity only 两个尺度标签；露点必带打码类标签，所以全裸=其一，半裸=都不带的其余。 */
+/**
+ * 尺度三档（主人 2026-12-14 定：「必须注明无码的才是全裸的」）：
+ * 全裸 = 明确标了 other:uncensored；不裸 = other:non-nude；半裸 = 其余（含有码、以及露点但没标打码的）。
+ * 有码（mosaic / full censorship）另外打「有码」标签。
+ */
 private val TIERS = arrayOf("全部", "全裸", "半裸", "不裸")
 
 class NudityFilter : Filter.Select<String>("尺度", TIERS) {
     val query: String? get() = when (state) {
-        1 -> "-$NON_NUDE " + NUDE_TAGS.joinToString(" ") { "~$it" }
-        2 -> "-$NON_NUDE " + NUDE_TAGS.joinToString(" ") { "-$it" }
+        1 -> "-$NON_NUDE $UNCENSORED"
+        2 -> "-$NON_NUDE -$UNCENSORED"
         3 -> NON_NUDE
         else -> null
     }
 }
 
 private const val NON_NUDE = "other:\"non-nude$\""
-private val NUDE_TAGS = listOf("nudity only", "mosaic censorship", "uncensored", "full censorship", "object insertion only").map { "other:\"$it$\"" }
-private val NUDE_TAG_NAMES = setOf("other:nudity only", "other:mosaic censorship", "other:uncensored", "other:full censorship", "other:object insertion only")
+private const val UNCENSORED = "other:\"uncensored$\""
+private val CENSORED_TAG_NAMES = setOf("other:mosaic censorship", "other:full censorship")
+
+/** 「有码」label from tags ("ns:name"). */
+fun censorLabel(tags: Collection<String>): String? = if (tags.any { it in CENSORED_TAG_NAMES }) "有码" else null
 
 /** Tier from a gallery's full tag list ("ns:name"). */
 fun nudityTier(tags: Collection<String>): String = when {
     "other:non-nude" in tags -> "不裸"
-    tags.any { it in NUDE_TAG_NAMES } -> "全裸"
+    "other:uncensored" in tags -> "全裸"
     else -> "半裸"
 }
 
@@ -69,9 +76,14 @@ abstract class EHCosplay : KeiSource() {
     override suspend fun getLatestMangaList(page: Int): MangasPage = list(page, "", MIN_RATING)
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        // Tapping the 全裸/半裸/不裸 genre in the app searches that word; treat it as the tier filter.
-        val tierFromQuery = TIERS.indexOf(query.trim()).takeIf { it > 0 }?.let { NudityFilter().apply { state = it }.query }
-        val text = if (tierFromQuery != null) null else query.trim().ifBlank { null }
+        // Tapping the 全裸/半裸/不裸 genre in the app searches that word; treat it as the tier filter. 有码 maps to its tag search.
+        val word = query.trim()
+        val tierFromQuery = TIERS.indexOf(word).takeIf { it > 0 }?.let { NudityFilter().apply { state = it }.query }
+        val text = when {
+            tierFromQuery != null -> null
+            word == "有码" -> CENSORED_TAG_NAMES.joinToString(" ") { "~other:\"${it.substringAfter(':')}$\"" }
+            else -> word.ifBlank { null }
+        }
         val q = listOfNotNull(text, tierFromQuery ?: filters.firstInstanceOrNull<NudityFilter>()?.query).joinToString(" ")
         return list(page, q, MIN_RATING + (filters.firstInstanceOrNull<MinRatingFilter>()?.state ?: 0))
     }
@@ -105,10 +117,11 @@ abstract class EHCosplay : KeiSource() {
             val rowTags = tr.select(".gt").map { it.attr("title") }
             val tier = when {
                 "other:non-nude" in rowTags -> "不裸"
-                rowTags.any { it in NUDE_TAG_NAMES } -> "全裸"
+                "other:uncensored" in rowTags -> "全裸"
+                rowTags.any { it in CENSORED_TAG_NAMES } -> "半裸"
                 else -> null
             }
-            genres = listOfNotNull(tier) + rowTags.map { it.substringAfter(':') }
+            genres = listOfNotNull(tier, censorLabel(rowTags)) + rowTags.map { it.substringAfter(':') }
             author = tr.select(".gt[title^=cosplayer:]").joinToString { it.attr("title").substringAfter(':') }.ifBlank { null }
             description = "★ ${"%.1f".format(rating)}"
             status = SManga.Status.COMPLETED
@@ -128,7 +141,7 @@ abstract class EHCosplay : KeiSource() {
             doc.selectFirst("#gd1 > div")?.attr("style")?.let { COVER.find(it)?.groupValues?.get(1) }?.let { manga.thumbnailUrl = it }
             val tags = doc.select("#taglist div[id^=td_]").map { it.id().removePrefix("td_").replace('_', ' ') }
             if (tags.isNotEmpty()) {
-                manga.genres = listOf(nudityTier(tags)) + tags.map { it.substringAfter(':') }
+                manga.genres = listOfNotNull(nudityTier(tags), censorLabel(tags)) + tags.map { it.substringAfter(':') }
                 manga.author = tags.filter { it.startsWith("cosplayer:") }.joinToString { it.substringAfter(':') }.ifBlank { null }
             }
             val info = doc.select("#gdd tr").joinToString("\n") { it.text() }
