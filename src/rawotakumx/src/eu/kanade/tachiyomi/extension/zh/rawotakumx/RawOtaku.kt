@@ -7,26 +7,26 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.rateLimit
 import keiyoushi.source.model.Page
 import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import org.jsoup.Jsoup
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
-import keiyoushi.source.model.SManga
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -41,11 +41,26 @@ private const val MANGAX_CHAPTER_URL = "http://192.168.10.52:8795/chapter"
 // entry; the fragment is never sent over the wire.
 private const val MX_FRAGMENT = "mx"
 
+// Covers live on mgoimg.view47.com, which sits behind a Cloudflare managed challenge (2026-12-14) that the
+// app's HTTP client cannot pass. wsrv.nl fetches the same file server-side and passes it through.
+private const val COVER_HOST = "mgoimg.view47.com"
+private const val COVER_PROXY = "https://wsrv.nl/"
+
 @Source
 abstract class RawOtaku : MangaReader() {
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(2)
+        .addInterceptor(::proxyCover)
         .addInterceptor(::translateImage)
+
+    private fun proxyCover(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        if (request.url.host != COVER_HOST) return chain.proceed(request)
+        val url = COVER_PROXY.toHttpUrl().newBuilder()
+            .addQueryParameter("url", request.url.toString().removePrefix("https://"))
+            .build()
+        return chain.proceed(request.newBuilder().url(url).build())
+    }
 
     // The app fetches the raw page itself (so Cloudflare is handled by its own interceptor/cookies),
     // then posts the bytes to the home mangax proxy (OCR + LLM translation). Off the home LAN
