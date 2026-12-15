@@ -110,12 +110,20 @@ abstract class RawOtaku : MangaReader() {
             .build()
     }
 
-    private fun mangaxReachable(): Boolean = try {
-        txClient.newBuilder().connectTimeout(1500, TimeUnit.MILLISECONDS).readTimeout(3, TimeUnit.SECONDS).build()
-            .newCall(Request.Builder().url(MANGAX_STATUS_URL).build())
-            .execute().use { it.isSuccessful }
-    } catch (_: IOException) {
-        false
+    // Right after the screen wakes, Wi-Fi may still be reconnecting and the pool may hold a connection
+    // that died while asleep; one failed probe would leave the whole chapter raw. Retry on fresh
+    // connections before concluding we are away from home (~6s worst case off-LAN).
+    private fun mangaxReachable(): Boolean {
+        val probe = txClient.newBuilder().connectTimeout(1500, TimeUnit.MILLISECONDS).readTimeout(3, TimeUnit.SECONDS).build()
+        repeat(3) { attempt ->
+            try {
+                if (probe.newCall(Request.Builder().url(MANGAX_STATUS_URL).build()).execute().use { it.isSuccessful }) return true
+            } catch (_: IOException) {
+                probe.connectionPool.evictAll()
+            }
+            if (attempt < 2) Thread.sleep(500)
+        }
+        return false
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
