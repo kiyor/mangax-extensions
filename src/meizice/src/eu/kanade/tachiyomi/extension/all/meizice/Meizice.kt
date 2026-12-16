@@ -86,8 +86,8 @@ abstract class Meizice : KeiSource() {
     private fun testManga() = SManga.create().apply {
         url = TEST_URL
         title = "【测试】动图能不能播"
-        thumbnailUrl = "$TEST_BASE/clip.gif"
-        description = "第 1 页动态 WebP（540 宽 12fps，1.2MB），第 2 页 GIF（480 宽 10fps，2.3MB），都是同一段 6 秒视频。看哪一页会动。"
+        thumbnailUrl = "$TEST_BASE/clip2.gif"
+        description = "竖屏版（原视频横着存，逆时针转 90°）。第 1 页动态 WebP（540×960 12fps，2.3MB），第 2 页 GIF（480×853 10fps，6.7MB），同一段 6 秒视频。"
         status = SManga.Status.COMPLETED
         updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
     }
@@ -167,7 +167,7 @@ abstract class Meizice : KeiSource() {
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        if (chapter.url == TEST_URL) return listOf("clip.webp", "clip.gif").mapIndexed { i, f -> Page(i, imageUrl = "$TEST_BASE/$f") }
+        if (chapter.url == TEST_URL) return listOf("clip2.webp", "clip2.gif").mapIndexed { i, f -> Page(i, imageUrl = "$TEST_BASE/$f") }
         val first = client.get(baseUrl + chapter.url, Fetch.DOCUMENT).asJsoup()
         val last = first.select("a[data-page]").mapNotNull { it.attr("data-page").toIntOrNull() }.maxOrNull() ?: 1
         val urls = LinkedHashSet<String>()
