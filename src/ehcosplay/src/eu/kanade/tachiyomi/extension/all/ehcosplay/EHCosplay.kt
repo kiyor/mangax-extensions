@@ -114,6 +114,8 @@ abstract class EHCosplay : KeiSource() {
         val text = when {
             tierFromQuery != null -> null
             word == "有码" -> CENSORED_TAG_NAMES.joinToString(" ") { "~other:\"${it.substringAfter(':')}$\"" }
+            // Tapping the "uploader:<name>" genre (or typing it) searches that uploader; EH needs quotes when the name has spaces.
+            word.startsWith(UPLOADER) && ' ' in word -> "$UPLOADER\"${word.removePrefix(UPLOADER).trim('"')}\""
             else -> word.ifBlank { null }
         }
         val q = listOfNotNull(text, tierFromQuery ?: filters.firstInstanceOrNull<NudityFilter>()?.query).joinToString(" ")
@@ -159,7 +161,7 @@ abstract class EHCosplay : KeiSource() {
                 rowTags.any { it in CENSORED_TAG_NAMES } -> "半裸"
                 else -> null
             }
-            genres = listOfNotNull(tier, censorLabel(rowTags)) + rowTags.map { it.substringAfter(':') }
+            genres = listOfNotNull(tier, censorLabel(rowTags), uploaderTag(tr)) + rowTags.map { it.substringAfter(':') }
             author = tr.select(".gt[title^=cosplayer:]").joinToString { it.attr("title").substringAfter(':') }.ifBlank { null }
             description = "★ ${"%.1f".format(rating)}"
             status = SManga.Status.COMPLETED
@@ -180,7 +182,7 @@ abstract class EHCosplay : KeiSource() {
             doc.selectFirst("#gd1 > div")?.attr("style")?.let { COVER.find(it)?.groupValues?.get(1) }?.let { manga.thumbnailUrl = it }
             val tags = doc.select("#taglist div[id^=td_]").map { it.id().removePrefix("td_").replace('_', ' ') }
             if (tags.isNotEmpty()) {
-                manga.genres = listOfNotNull(nudityTier(tags), censorLabel(tags)) + tags.map { it.substringAfter(':') }
+                manga.genres = listOfNotNull(nudityTier(tags), censorLabel(tags), uploaderTag(doc.selectFirst("#gdn"))) + tags.map { it.substringAfter(':') }
                 manga.author = tags.filter { it.startsWith("cosplayer:") }.joinToString { it.substringAfter(':') }.ifBlank { null }
             }
             val info = doc.select("#gdd tr").joinToString("\n") { it.text() }
@@ -231,6 +233,11 @@ abstract class EHCosplay : KeiSource() {
 
     companion object {
         private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
+        private const val UPLOADER = "uploader:"
+
+        /** "uploader:<name>" from the row / #gdn link; kept with its prefix so tapping it searches that uploader. */
+        fun uploaderTag(el: Element?): String? = el?.selectFirst("a[href*=/uploader/]")?.text()?.trim()?.takeIf { it.isNotEmpty() }?.let { UPLOADER + it }
+
         private val PAGES = Regex("""(\d+) pages?""")
 
         /** Page count goes in front, same as 爱妹子 ("88P1V …"): "104P title". */
