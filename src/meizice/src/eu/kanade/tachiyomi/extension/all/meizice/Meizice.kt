@@ -190,7 +190,8 @@ abstract class Meizice : KeiSource() {
         private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         private const val ARTICLE = "article.excerpt[data-content-kind=album]"
         private const val TEST_URL = "/__mx_anim_test__/"
-        private const val TEST_BASE = "https://s3.us-west-1.wasabisys.com/kiyor-agent-images/mangax-test"
+        // Home NAS (TrueNAS 70, fs service /statics); LAN only.
+        private const val TEST_BASE = "http://192.168.10.70:8080/statics/mangax-test"
 
         /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
         private const val HOT_CHUNK = 6
