@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "E-Hentai Cosplay"
-    versionCode = 4
+    versionCode = 5
     contentWarning = ContentWarning.NSFW
 
     source {

@@ -140,7 +140,8 @@ abstract class EHCosplay : KeiSource() {
         if (rating < minRating) return null
         return SManga.create().apply {
             url = a.attr("href").toHttpUrl().encodedPath
-            title = a.selectFirst(".glink")?.text() ?: a.text()
+            val pages = tr.select("div").firstNotNullOfOrNull { PAGES.matchEntire(it.ownText().trim())?.groupValues?.get(1) }
+            title = withCount(a.selectFirst(".glink")?.text() ?: a.text(), pages)
             thumbnailUrl = tr.selectFirst(".glthumb img")?.let { img -> img.absUrl("data-src").ifBlank { img.absUrl("src") } }
             // The compact list shows only some tags, so the tier is only labelled here when they decide it; details label it from the full list.
             val rowTags = tr.select(".gt").map { it.attr("title") }
@@ -166,7 +167,8 @@ abstract class EHCosplay : KeiSource() {
     ): SMangaUpdate {
         if (fetchDetails) {
             val doc = gallery(manga.url, 0)
-            doc.selectFirst("#gn")?.text()?.takeIf { it.isNotBlank() }?.let { manga.title = it }
+            val pages = doc.select("#gdd tr").firstNotNullOfOrNull { PAGES.matchEntire(it.selectFirst(".gdt2")?.text()?.trim().orEmpty())?.groupValues?.get(1) }
+            doc.selectFirst("#gn")?.text()?.takeIf { it.isNotBlank() }?.let { manga.title = withCount(it, pages) }
             doc.selectFirst("#gd1 > div")?.attr("style")?.let { COVER.find(it)?.groupValues?.get(1) }?.let { manga.thumbnailUrl = it }
             val tags = doc.select("#taglist div[id^=td_]").map { it.id().removePrefix("td_").replace('_', ' ') }
             if (tags.isNotEmpty()) {
@@ -220,6 +222,11 @@ abstract class EHCosplay : KeiSource() {
     )
 
     companion object {
+        private val PAGES = Regex("""(\d+) pages?""")
+
+        /** Page count goes in front, same as 爱妹子 ("88P1V …"): "104P title". */
+        fun withCount(title: String, pages: String?): String = if (pages == null) title else "${pages}P $title"
+
         private const val MIN_RATING = 3
         private const val POPULAR_MIN_RATING = 4
 

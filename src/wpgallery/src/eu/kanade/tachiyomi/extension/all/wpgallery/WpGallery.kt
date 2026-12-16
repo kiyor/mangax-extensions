@@ -223,7 +223,7 @@ abstract class WpGallery : KeiSource() {
 
     private fun toManga(post: WpPost) = SManga.create().apply {
         url = "/?p=${post.id}"
-        title = Jsoup.parse(post.title.rendered).text()
+        title = countFirst(Jsoup.parse(post.title.rendered).text())
         thumbnailUrl = post.embedded?.featured?.firstOrNull()?.sourceUrl?.let(::fixImageUrl)
         genres = post.embedded?.terms.orEmpty().flatten()
             .filter { it.taxonomy == "category" || it.taxonomy == "post_tag" }
@@ -309,6 +309,16 @@ abstract class WpGallery : KeiSource() {
 
     companion object {
         private const val PER_PAGE = 24
+
+        /** XiuRen "… [138P]" / NudeBird "… (53P)": count goes in front like 爱妹子 → "138P …". */
+        private val COUNT_SUFFIX = Regex("""\s*[\[(（]\s*(\d+\s*[PpVv](?:\s*\+?\s*\d+\s*[Vv])?)\s*[\])）]\s*$""")
+
+        fun countFirst(title: String): String {
+            val m = COUNT_SUFFIX.find(title) ?: return title
+            val rest = title.substring(0, m.range.first).trim()
+            return if (rest.isEmpty()) title else "${m.groupValues[1].replace(" ", "").uppercase()} $rest"
+        }
+
         private val DATE_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT)
 
         /** Views accumulate with age, so older posts need proportionally more: views ÷ (age in days + 2)^1.5. */
