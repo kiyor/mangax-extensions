@@ -23,12 +23,13 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 
 class TypeFilter : Filter.Select<String>("分类", TYPES.map { it.first }.toTypedArray()) {
     val id: Int? get() = TYPES[state].second
 }
 
-class SortFilter : Filter.Select<String>("排序", arrayOf("最新", "最热"))
+class SortFilter : Filter.Select<String>("排序", arrayOf("最新", "热门（热度按时间降权）", "历史最热"))
 
 private val TYPES = listOf(
     "全部" to null,
@@ -56,7 +57,29 @@ abstract class Meizice : KeiSource() {
 
     override fun Headers.Builder.configureHeaders(): Headers.Builder = set("User-Agent", DESKTOP_UA).add("Referer", "$baseUrl/")
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = listing("/sort/hot/", page)
+    /**
+     * 热门 = the site's /sort/hot/ is all-time (top entries are from 2021–2024), so instead each app page takes
+     * [HOT_CHUNK] pages of /sort/new/ and re-sorts them by [hotScore]: the site's hot counter divided by age^1.5.
+     * Chunks are consecutive in time, so later pages are older and rank lower anyway.
+     */
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val now = System.currentTimeMillis()
+        val pool = ArrayList<Pair<SManga, Double>>()
+        var hasNext = true
+        for (p in (page - 1) * HOT_CHUNK + 1..page * HOT_CHUNK) {
+            val path = if (p == 1) "/sort/new/" else "/sort/new/page/$p/"
+            val doc = client.get(baseUrl + path, Fetch.DOCUMENT).asJsoup()
+            for (art in doc.select(ARTICLE)) {
+                val manga = toManga(art) ?: continue
+                val hot = art.selectFirst("footer hot")?.text()?.filter(Char::isDigit)?.toLongOrNull() ?: 0L
+                val ageDays = art.selectFirst("footer time")?.text()?.let { day(it) }?.let { (now - it) / 86_400_000.0 } ?: 0.0
+                pool += manga to hotScore(hot, ageDays)
+            }
+            hasNext = doc.select("link[rel=next], a[data-page=${p + 1}]").isNotEmpty()
+            if (!hasNext) break
+        }
+        return MangasPage(pool.distinctBy { it.first.url }.sortedByDescending { it.second }.map { it.first }, hasNext && pool.isNotEmpty())
+    }
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = listing("/sort/new/", page)
 
@@ -68,7 +91,11 @@ abstract class Meizice : KeiSource() {
             return parseList(client.get(url, Fetch.DOCUMENT).asJsoup(), page)
         }
         filters.firstInstanceOrNull<TypeFilter>()?.id?.let { return listing("/type/$it/", page) }
-        return if (filters.firstInstanceOrNull<SortFilter>()?.state == 1) getPopularMangaList(page) else getLatestMangaList(page)
+        return when (filters.firstInstanceOrNull<SortFilter>()?.state) {
+            1 -> getPopularMangaList(page)
+            2 -> listing("/sort/hot/", page)
+            else -> getLatestMangaList(page)
+        }
     }
 
     private suspend fun listing(base: String, page: Int): MangasPage {
@@ -77,20 +104,22 @@ abstract class Meizice : KeiSource() {
     }
 
     private fun parseList(doc: Document, page: Int): MangasPage {
-        val mangas = doc.select("article.excerpt[data-content-kind=album]").mapNotNull { art ->
-            val a = art.selectFirst("a.imgbox-link[href^=/article/]") ?: return@mapNotNull null
-            SManga.create().apply {
-                url = a.attr("href")
-                title = a.attr("title").ifBlank { art.selectFirst("img")?.attr("alt").orEmpty() }
-                thumbnailUrl = art.selectFirst("img[data-original-src]")?.absUrl("data-original-src")
-                genres = listOfNotNull(art.selectFirst("a.imgbox-a")?.text()?.takeIf { it.isNotBlank() })
-                status = SManga.Status.COMPLETED
-                updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
-            }
-        }.distinctBy { it.url }
+        val mangas = doc.select(ARTICLE).mapNotNull { toManga(it) }.distinctBy { it.url }
         // Pager links are href="#" with data-page (JS-driven); <link rel=next> is in <head>.
         val hasNext = mangas.isNotEmpty() && doc.select("link[rel=next], a[data-page=${page + 1}]").isNotEmpty()
         return MangasPage(mangas, hasNext)
+    }
+
+    private fun toManga(art: Element): SManga? {
+        val a = art.selectFirst("a.imgbox-link[href^=/article/]") ?: return null
+        return SManga.create().apply {
+            url = a.attr("href")
+            title = a.attr("title").ifBlank { art.selectFirst("img")?.attr("alt").orEmpty() }
+            thumbnailUrl = art.selectFirst("img[data-original-src]")?.absUrl("data-original-src")
+            genres = listOfNotNull(art.selectFirst("a.imgbox-a")?.text()?.takeIf { it.isNotBlank() })
+            status = SManga.Status.COMPLETED
+            updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
+        }
     }
 
     override suspend fun getMangaUpdate(
@@ -144,5 +173,18 @@ abstract class Meizice : KeiSource() {
 
     companion object {
         private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+        private const val ARTICLE = "article.excerpt[data-content-kind=album]"
+
+        /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
+        private const val HOT_CHUNK = 6
+
+        /** Site hot counter ÷ (age in days + 2)^1.5 — views accumulate with age, so older sets need proportionally more. */
+        fun hotScore(hot: Long, ageDays: Double): Double = hot / Math.pow(ageDays.coerceAtLeast(0.0) + 2.0, 1.5)
+
+        private val DAY = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        }
+
+        fun day(text: String): Long? = runCatching { synchronized(DAY) { DAY.parse(text.trim())?.time } }.getOrNull()
     }
 }

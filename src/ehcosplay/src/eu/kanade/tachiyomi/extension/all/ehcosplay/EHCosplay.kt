@@ -71,7 +71,31 @@ abstract class EHCosplay : KeiSource() {
 
     private val cursors = ConcurrentHashMap<String, String>()
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = list(page, "", 4)
+    /**
+     * 热门 = weighted ranking, not the site's newest-first order: each app page pulls [POPULAR_CHUNK] listing pages
+     * (≥[POPULAR_MIN_RATING] stars) and re-sorts them by [hotScore] — rating dominates, age decays it.
+     * Chunks are consecutive in time, so later pages are older and rank lower anyway.
+     */
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val pool = ArrayList<Pair<SManga, Double>>()
+        var cursor: String? = if (page > 1) cursors["pop|$page"] ?: return MangasPage(emptyList(), false) else null
+        val now = System.currentTimeMillis()
+        repeat(POPULAR_CHUNK) {
+            val url = listUrl("", POPULAR_MIN_RATING)
+            if (cursor != null) url.addQueryParameter("next", cursor)
+            val doc = client.get(url.build(), Fetch.DOCUMENT).asJsoup()
+            for (tr in doc.select("table.itg tr")) {
+                val manga = parseRow(tr, POPULAR_MIN_RATING) ?: continue
+                val rating = rating(tr.selectFirst(".ir")!!.attr("style"))
+                val ageHours = tr.selectFirst("[id^=posted_]")?.text()?.let { posted(it) }?.let { (now - it) / 3_600_000.0 } ?: 0.0
+                pool += manga to hotScore(rating, ageHours)
+            }
+            cursor = doc.selectFirst("a#unext[href], a#dnext[href]")?.attr("href")?.toHttpUrl()?.queryParameter("next")
+            if (cursor == null) return MangasPage(pool.sortedByDescending { it.second }.map { it.first }, false)
+        }
+        cursors["pop|${page + 1}"] = cursor!!
+        return MangasPage(pool.sortedByDescending { it.second }.map { it.first }, true)
+    }
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = list(page, "", MIN_RATING)
 
@@ -90,18 +114,23 @@ abstract class EHCosplay : KeiSource() {
 
     private suspend fun list(page: Int, query: String, minRating: Int): MangasPage {
         val key = "$query|$minRating"
-        val url = baseUrl.toHttpUrl().newBuilder()
-            .addQueryParameter("f_cats", ALL_BUT_COSPLAY.toString())
-            .addQueryParameter("advsearch", "1")
-            .addQueryParameter("f_sr", "on")
-            .addQueryParameter("f_srdd", minRating.toString())
-        if (query.isNotEmpty()) url.addQueryParameter("f_search", query)
+        val url = listUrl(query, minRating)
         if (page > 1) url.addQueryParameter("next", cursors["$key|$page"] ?: return MangasPage(emptyList(), false))
         val doc = client.get(url.build(), Fetch.DOCUMENT).asJsoup()
         val mangas = doc.select("table.itg tr").mapNotNull { parseRow(it, minRating) }
         val next = doc.selectFirst("a#unext[href], a#dnext[href]")?.attr("href")?.toHttpUrl()?.queryParameter("next")
         if (next != null) cursors["$key|${page + 1}"] = next
         return MangasPage(mangas, next != null)
+    }
+
+    private fun listUrl(query: String, minRating: Int): HttpUrl.Builder {
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addQueryParameter("f_cats", ALL_BUT_COSPLAY.toString())
+            .addQueryParameter("advsearch", "1")
+            .addQueryParameter("f_sr", "on")
+            .addQueryParameter("f_srdd", minRating.toString())
+        if (query.isNotEmpty()) url.addQueryParameter("f_search", query)
+        return url
     }
 
     private fun parseRow(tr: Element, minRating: Int): SManga? {
@@ -192,6 +221,26 @@ abstract class EHCosplay : KeiSource() {
 
     companion object {
         private const val MIN_RATING = 3
+        private const val POPULAR_MIN_RATING = 4
+
+        /** Listing pages (25 rows, roughly one day of ≥3-star cosplay each) re-ranked per 热门 page. */
+        private const val POPULAR_CHUNK = 6
+
+        /**
+         * Rating weight (r − 2.5)² — 4★ 2.25, 4.5★ 4, 5★ 6.25 — divided by √(age in days + 1).
+         * So a 5★ from 5 days ago (2.55) still beats a fresh 4★ (2.25), but loses to a 1-day-old 4.5★ (2.83).
+         */
+        fun hotScore(rating: Double, ageHours: Double): Double {
+            val w = (rating - 2.5) * (rating - 2.5)
+            return w / Math.sqrt(ageHours.coerceAtLeast(0.0) / 24.0 + 1.0)
+        }
+
+        private val POSTED = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+
+        /** Listing "posted" column, e.g. "2026-12-16 00:01" (UTC). */
+        fun posted(text: String): Long? = runCatching { synchronized(POSTED) { POSTED.parse(text.trim())?.time } }.getOrNull()
 
         // f_cats is a bitmask of EXCLUDED categories: all ten (1023) minus Cosplay (64).
         private const val ALL_BUT_COSPLAY = 1023 - 64

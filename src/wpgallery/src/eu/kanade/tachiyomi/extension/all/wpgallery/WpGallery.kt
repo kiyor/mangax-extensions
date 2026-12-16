@@ -68,7 +68,18 @@ class CategoryFilter(private val cats: List<WpCategory>) :
  * A site's "most viewed" listing. [rest] rankings are a REST orderby (they combine with search/category);
  * the others are theme pages scraped for post links, then resolved through the REST API by slug.
  */
-class Ranking(val label: String, val path: String = "", val selector: String = "", val paged: Boolean = false, val rest: Boolean = false)
+class Ranking(
+    val label: String,
+    val path: String = "",
+    val selector: String = "",
+    val paged: Boolean = false,
+    val rest: Boolean = false,
+    /** rest only: limit to posts from the last N days (orderby=post_views otherwise surfaces 2020–2022 posts). */
+    val withinDays: Int = 0,
+    /** Weighted: merge these theme pages, read each post's view count, re-sort by views ÷ age^1.5. */
+    val weighted: List<String> = emptyList(),
+    val viewsSelector: String = "",
+)
 
 class SortFilter(rankings: List<Ranking>) :
     Filter.Select<String>("排序", (listOf("最新") + rankings.map { it.label }).toTypedArray())
@@ -100,10 +111,11 @@ abstract class WpGallery : KeiSource() {
                 Ranking(mapOf("week" to "本周热门", "month" to "本月热门", "year" to "年度热门")[p]!!, "/top-$p-viewed/page/%d/", ".ml-item > a[href]", paged = true)
             }
             "xiuren.biz" -> listOf(
+                Ranking("热门（浏览按时间降权）", selector = "h3.jeg_post_title a", weighted = listOf("/popular-this-month/", "/most_popular/"), viewsSelector = ".jeg_meta_views"),
                 Ranking("最热", "/most_popular/", "h3.jeg_post_title a"),
                 Ranking("本月热门", "/popular-this-month/", "h3.jeg_post_title a"),
             )
-            "nudebird.biz" -> listOf(Ranking("浏览最多", rest = true))
+            "nudebird.biz" -> listOf(Ranking("热门（近 30 天浏览最多）", rest = true, withinDays = 30), Ranking("浏览最多（全部时间）", rest = true))
             else -> emptyList()
         }
     }
@@ -121,21 +133,50 @@ abstract class WpGallery : KeiSource() {
 
     private suspend fun rankingList(r: Ranking, page: Int, query: String, filters: FilterList): MangasPage {
         if (r.rest) return restList(page, query, filters, r)
+        if (r.weighted.isNotEmpty()) return weightedList(r, page)
         if (!r.paged && page > 1) return MangasPage(emptyList(), false)
         val doc = client.get(baseUrl + r.path.replace("%d", page.toString()), Fetch.DOCUMENT).asJsoup()
         // Links keep WordPress' own percent-encoded slugs, which is exactly what the REST slug filter matches.
-        val slugs = doc.select(r.selector).map { it.attr("href").trimEnd('/').substringAfterLast('/') }
-            .filter { it.isNotBlank() }.distinct()
+        val slugs = doc.select(r.selector).map { slugOf(it.attr("href")) }.filter { it.isNotBlank() }.distinct()
         if (slugs.isEmpty()) return MangasPage(emptyList(), false)
+        val bySlug = postsBySlug(slugs)
+        val mangas = slugs.mapNotNull { bySlug[it.lowercase()] }.map(::toManga)
+        return MangasPage(mangas, r.paged && slugs.size >= 20)
+    }
+
+    /** Site rankings are all-time or calendar-month; merge them and rank by views ÷ (age in days + 2)^1.5 instead. */
+    private suspend fun weightedList(r: Ranking, page: Int): MangasPage {
+        if (page > 1) return MangasPage(emptyList(), false)
+        val views = LinkedHashMap<String, Long>()
+        for (path in r.weighted) {
+            val doc = client.get(baseUrl + path, Fetch.DOCUMENT).asJsoup()
+            for (a in doc.select(r.selector)) {
+                val slug = slugOf(a.attr("href")).takeIf { it.isNotBlank() } ?: continue
+                val block = a.parents().firstOrNull { it.selectFirst(r.viewsSelector) != null } ?: continue
+                views[slug] = maxOf(views[slug] ?: 0L, viewCount(block.selectFirst(r.viewsSelector)!!.text()))
+            }
+        }
+        if (views.isEmpty()) return MangasPage(emptyList(), false)
+        val bySlug = postsBySlug(views.keys.toList())
+        val now = System.currentTimeMillis()
+        val mangas = views.entries.mapNotNull { (slug, v) ->
+            val post = bySlug[slug.lowercase()] ?: return@mapNotNull null
+            val ageDays = parseDate(post.date).takeIf { it > 0 }?.let { (now - it) / 86_400_000.0 } ?: 0.0
+            post to hotScore(v, ageDays)
+        }.sortedByDescending { it.second }.map { toManga(it.first) }
+        return MangasPage(mangas, false)
+    }
+
+    private fun slugOf(href: String) = href.trimEnd('/').substringAfterLast('/')
+
+    private suspend fun postsBySlug(slugs: List<String>): Map<String, WpPost> {
         val url = "$api/posts".toHttpUrl().newBuilder()
             .addEncodedQueryParameter("slug", slugs.joinToString(","))
             .addQueryParameter("per_page", "100")
             .addQueryParameter("_embed", "wp:featuredmedia,wp:term")
             .addQueryParameter("_fields", "id,slug,date,link,title,_links,_embedded")
             .build()
-        val bySlug = client.get(url, Fetch.XHR).parseAs<List<WpPost>>().associateBy { it.slug.lowercase() }
-        val mangas = slugs.mapNotNull { bySlug[it.lowercase()] }.map(::toManga)
-        return MangasPage(mangas, r.paged && slugs.size >= 20)
+        return client.get(url, Fetch.XHR).parseAs<List<WpPost>>().associateBy { it.slug.lowercase() }
     }
 
     private suspend fun restList(page: Int, query: String, filters: FilterList, r: Ranking?): MangasPage {
@@ -155,6 +196,11 @@ abstract class WpGallery : KeiSource() {
         }
         // post-views-counter hooks WP_Query, so the REST API accepts its orderby.
         if (r != null) url.addQueryParameter("orderby", "post_views").addQueryParameter("order", "desc")
+        if (r != null && r.withinDays > 0) {
+            val since = java.text.SimpleDateFormat("yyyy-MM-dd'T'00:00:00", java.util.Locale.US)
+                .format(java.util.Date(System.currentTimeMillis() - r.withinDays * 86_400_000L))
+            url.addQueryParameter("after", since)
+        }
         filters.firstInstanceOrNull<CategoryFilter>()?.selected?.let { url.addQueryParameter("categories", it.toString()) }
         // WordPress answers 400 rest_post_invalid_page_number past the last page.
         val response = client.get(url.build(), Fetch.XHR, ensureSuccess = false)
@@ -249,5 +295,15 @@ abstract class WpGallery : KeiSource() {
     companion object {
         private const val PER_PAGE = 24
         private val DATE_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT)
+
+        /** Views accumulate with age, so older posts need proportionally more: views ÷ (age in days + 2)^1.5. */
+        fun hotScore(views: Long, ageDays: Double): Double = views / Math.pow(ageDays.coerceAtLeast(0.0) + 2.0, 1.5)
+
+        /** "329.5k" / "1.2m" / "980" → count. */
+        fun viewCount(text: String): Long {
+            val m = Regex("""([\d.,]+)\s*([kKmM]?)""").find(text) ?: return 0L
+            val n = m.groupValues[1].replace(",", "").toDoubleOrNull() ?: return 0L
+            return (n * when (m.groupValues[2].lowercase()) { "k" -> 1e3; "m" -> 1e6; else -> 1.0 }).toLong()
+        }
     }
 }
