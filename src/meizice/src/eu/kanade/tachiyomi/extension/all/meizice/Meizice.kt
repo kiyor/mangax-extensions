@@ -31,6 +31,9 @@ class TypeFilter : Filter.Select<String>("分类", TYPES.map { it.first }.toType
 
 class SortFilter : Filter.Select<String>("排序", arrayOf("最新", "热门（热度按时间降权）", "历史最热"))
 
+/** Site tag「视频」(/tag/4111/) lists every album that has a video; titles end in "…P<n>V". */
+class VideoFilter : Filter.CheckBox("只看有视频")
+
 private val TYPES = listOf(
     "全部" to null,
     "Cosplay" to 6,
@@ -94,11 +97,14 @@ abstract class Meizice : KeiSource() {
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val q = query.trim()
+        val videoOnly = filters.firstInstanceOrNull<VideoFilter>()?.state == true
         if (q.isNotEmpty()) {
             val path = if (page == 1) "/search/" else "/search/page/$page/"
             val url = (baseUrl + path).toHttpUrl().newBuilder().addQueryParameter("s", q).build()
-            return parseList(client.get(url, Fetch.DOCUMENT).asJsoup(), page)
+            val res = parseList(client.get(url, Fetch.DOCUMENT).asJsoup(), page)
+            return if (videoOnly) MangasPage(res.mangas.filter { VIDEO_TITLE.containsMatchIn(it.title) }, res.hasNextPage) else res
         }
+        if (videoOnly) return listing(VIDEO_TAG, page)
         filters.firstInstanceOrNull<TypeFilter>()?.id?.let { return listing("/type/$it/", page) }
         return when (filters.firstInstanceOrNull<SortFilter>()?.state) {
             1 -> getPopularMangaList(page)
@@ -181,7 +187,8 @@ abstract class Meizice : KeiSource() {
     }
 
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        Filter.Header("有关键词时忽略分类和排序；分类不支持排序"),
+        Filter.Header("有关键词时忽略分类和排序；分类不支持排序；只看有视频时按最新、忽略分类和排序"),
+        VideoFilter(),
         SortFilter(),
         TypeFilter(),
     )
@@ -189,6 +196,8 @@ abstract class Meizice : KeiSource() {
     companion object {
         private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         private const val ARTICLE = "article.excerpt[data-content-kind=album]"
+        private const val VIDEO_TAG = "/tag/4111/"
+        private val VIDEO_TITLE = Regex("""\d+V\b""")
         private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
 
         /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
