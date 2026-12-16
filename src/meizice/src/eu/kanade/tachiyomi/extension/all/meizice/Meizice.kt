@@ -129,7 +129,7 @@ abstract class Meizice : KeiSource() {
         val a = art.selectFirst("a.imgbox-link[href^=/article/]") ?: return null
         return SManga.create().apply {
             url = a.attr("href")
-            title = a.attr("title").ifBlank { art.selectFirst("img")?.attr("alt").orEmpty() }
+            title = countFirst(a.attr("title").ifBlank { art.selectFirst("img")?.attr("alt").orEmpty() })
             thumbnailUrl = art.selectFirst("img[data-original-src]")?.absUrl("data-original-src")
             genres = listOfNotNull(art.selectFirst("a.imgbox-a")?.text()?.takeIf { it.isNotBlank() })
             status = SManga.Status.COMPLETED
@@ -145,7 +145,7 @@ abstract class Meizice : KeiSource() {
     ): SMangaUpdate {
         if (fetchDetails) {
             val doc = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
-            doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }?.let { manga.title = it }
+            doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }?.let { manga.title = countFirst(it) }
             doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() }?.let { manga.thumbnailUrl = it }
             val tags = doc.select(".article-tags a[href^=/tag/]").map { it.text() }.filter { it.isNotBlank() }.distinct()
             if (tags.isNotEmpty()) manga.genres = tags
@@ -198,6 +198,15 @@ abstract class Meizice : KeiSource() {
         private const val ARTICLE = "article.excerpt[data-content-kind=album]"
         private const val VIDEO_TAG = "/tag/4111/"
         private val VIDEO_TITLE = Regex("""\d+V\b""")
+
+        /** Site titles end in a count like "88P", "88P1V", "20G4V", "86P56V"; show it first: "88P1V [写真] …". */
+        private val COUNT_SUFFIX = Regex("""\s*-?\s*((?:\d+[PGV])+)\s*$""")
+
+        fun countFirst(title: String): String {
+            val m = COUNT_SUFFIX.find(title) ?: return title
+            val rest = title.substring(0, m.range.first).trim()
+            return if (rest.isEmpty()) title else "${m.groupValues[1]} $rest"
+        }
         private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
 
         /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
