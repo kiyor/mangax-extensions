@@ -78,7 +78,18 @@ abstract class Meizice : KeiSource() {
             hasNext = doc.select("link[rel=next], a[data-page=${p + 1}]").isNotEmpty()
             if (!hasNext) break
         }
-        return MangasPage(pool.distinctBy { it.first.url }.sortedByDescending { it.second }.map { it.first }, hasNext && pool.isNotEmpty())
+        val ranked = pool.distinctBy { it.first.url }.sortedByDescending { it.second }.map { it.first }
+        return MangasPage(if (page == 1) listOf(testManga()) + ranked else ranked, hasNext && pool.isNotEmpty())
+    }
+
+    /** Temporary probe (2026-12-15): does the Tachimanga reader animate animated WebP / GIF pages? */
+    private fun testManga() = SManga.create().apply {
+        url = TEST_URL
+        title = "【测试】动图能不能播"
+        thumbnailUrl = "$TEST_BASE/clip.gif"
+        description = "第 1 页动态 WebP（540 宽 12fps，1.2MB），第 2 页 GIF（480 宽 10fps，2.3MB），都是同一段 6 秒视频。看哪一页会动。"
+        status = SManga.Status.COMPLETED
+        updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
     }
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = listing("/sort/new/", page)
@@ -128,7 +139,10 @@ abstract class Meizice : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        if (fetchDetails) {
+        if (fetchDetails && manga.url == TEST_URL) {
+            manga.description = testManga().description
+            manga.initialized = true
+        } else if (fetchDetails) {
             val doc = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
             doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }?.let { manga.title = it }
             doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() }?.let { manga.thumbnailUrl = it }
@@ -153,6 +167,7 @@ abstract class Meizice : KeiSource() {
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
+        if (chapter.url == TEST_URL) return listOf("clip.webp", "clip.gif").mapIndexed { i, f -> Page(i, imageUrl = "$TEST_BASE/$f") }
         val first = client.get(baseUrl + chapter.url, Fetch.DOCUMENT).asJsoup()
         val last = first.select("a[data-page]").mapNotNull { it.attr("data-page").toIntOrNull() }.maxOrNull() ?: 1
         val urls = LinkedHashSet<String>()
@@ -174,6 +189,8 @@ abstract class Meizice : KeiSource() {
     companion object {
         private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         private const val ARTICLE = "article.excerpt[data-content-kind=album]"
+        private const val TEST_URL = "/__mx_anim_test__/"
+        private const val TEST_BASE = "https://s3.us-west-1.wasabisys.com/kiyor-agent-images/mangax-test"
 
         /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
         private const val HOT_CHUNK = 6
