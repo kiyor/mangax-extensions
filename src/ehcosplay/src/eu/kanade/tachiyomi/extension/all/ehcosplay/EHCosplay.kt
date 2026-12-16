@@ -71,6 +71,14 @@ abstract class EHCosplay : KeiSource() {
 
     private val cursors = ConcurrentHashMap<String, String>()
 
+    /** "Open in WebView" goes to mangax's own page: all images + a 去码 button (Jasna LTX decensor, result swapped in). */
+    override fun getMangaUrl(manga: SManga): String = playerUrl(manga.url)
+
+    override fun getChapterUrl(chapter: SChapter): String = playerUrl(chapter.url)
+
+    private fun playerUrl(path: String): String =
+        MANGAX_PLAYER.toHttpUrl().newBuilder().addQueryParameter("url", baseUrl + path).build().toString()
+
     /**
      * 热门 = weighted ranking, not the site's newest-first order: each app page pulls [POPULAR_CHUNK] listing pages
      * (≥[POPULAR_MIN_RATING] stars) and re-sorts them by [hotScore] — rating dominates, age decays it.
@@ -222,6 +230,7 @@ abstract class EHCosplay : KeiSource() {
     )
 
     companion object {
+        private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
         private val PAGES = Regex("""(\d+) pages?""")
 
         /** Page count goes in front, same as 爱妹子 ("88P1V …"): "104P title". */
