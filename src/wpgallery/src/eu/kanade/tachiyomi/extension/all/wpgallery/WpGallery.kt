@@ -232,7 +232,6 @@ abstract class WpGallery : KeiSource() {
         updateStrategy = keiyoushi.source.model.UpdateStrategy.ONLY_FETCH_ONCE
         status = SManga.Status.COMPLETED
         memo = JsonObject(mapOf("date" to JsonPrimitive(parseDate(post.date))))
-        initialized = true
     }
 
     override suspend fun getMangaUpdate(
@@ -241,6 +240,22 @@ abstract class WpGallery : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
+        // The app may keep a row stored without genres (e.g. first seen through a listing that never filled them),
+        // so the details refresh always re-reads the post's own categories/tags.
+        if (fetchDetails) {
+            val id = manga.url.substringAfter("p=")
+            val url = "$api/posts/$id".toHttpUrl().newBuilder()
+                .addQueryParameter("_embed", "wp:featuredmedia,wp:term")
+                .addQueryParameter("_fields", "id,slug,date,link,title,_links,_embedded")
+                .build()
+            runCatching { client.get(url, Fetch.XHR).parseAs<WpPost>() }.getOrNull()?.let { post ->
+                val fresh = toManga(post)
+                if (fresh.genres.isNotEmpty()) manga.genres = fresh.genres
+                if (manga.thumbnailUrl.isNullOrBlank()) manga.thumbnailUrl = fresh.thumbnailUrl
+                manga.memo = fresh.memo
+            }
+            manga.initialized = true
+        }
         val date = runCatching { manga.memo["date"]!!.jsonPrimitive.long }.getOrDefault(0L)
         val chapter = SChapter.create().apply {
             url = manga.url
