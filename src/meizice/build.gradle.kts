@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "爱妹子"
-    versionCode = 6
+    versionCode = 7
     contentWarning = ContentWarning.NSFW
 
     source {

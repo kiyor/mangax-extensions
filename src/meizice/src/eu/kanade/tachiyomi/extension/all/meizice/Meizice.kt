@@ -79,18 +79,16 @@ abstract class Meizice : KeiSource() {
             if (!hasNext) break
         }
         val ranked = pool.distinctBy { it.first.url }.sortedByDescending { it.second }.map { it.first }
-        return MangasPage(if (page == 1) listOf(testManga()) + ranked else ranked, hasNext && pool.isNotEmpty())
+        return MangasPage(ranked, hasNext && pool.isNotEmpty())
     }
 
-    /** Temporary probe (2026-12-15): does the Tachimanga reader animate animated WebP / GIF pages? */
-    private fun testManga() = SManga.create().apply {
-        url = TEST_URL
-        title = "【测试】动图能不能播"
-        thumbnailUrl = "$TEST_BASE/clip2.gif"
-        description = "竖屏版（原视频横着存，逆时针转 90°）。第 1 页动态 WebP（540×960 12fps，2.3MB），第 2 页 GIF（480×853 10fps，6.7MB），同一段 6 秒视频。"
-        status = SManga.Status.COMPLETED
-        updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
-    }
+    /** "Open in WebView" goes to mangax's own page: video on top (custom player, HLS proxied), then all images, original link kept. */
+    override fun getMangaUrl(manga: SManga): String = playerUrl(manga.url)
+
+    override fun getChapterUrl(chapter: SChapter): String = playerUrl(chapter.url)
+
+    private fun playerUrl(path: String): String =
+        MANGAX_PLAYER.toHttpUrl().newBuilder().addQueryParameter("url", baseUrl + path).build().toString()
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = listing("/sort/new/", page)
 
@@ -139,20 +137,23 @@ abstract class Meizice : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        if (fetchDetails && manga.url == TEST_URL) {
-            manga.description = testManga().description
-            manga.initialized = true
-        } else if (fetchDetails) {
+        if (fetchDetails) {
             val doc = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
             doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }?.let { manga.title = it }
             doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() }?.let { manga.thumbnailUrl = it }
             val tags = doc.select(".article-tags a[href^=/tag/]").map { it.text() }.filter { it.isNotBlank() }.distinct()
             if (tags.isNotEmpty()) manga.genres = tags
-            manga.description = doc.select("script[type=application/ld+json]").firstNotNullOfOrNull { s ->
+            val desc = doc.select("script[type=application/ld+json]").firstNotNullOfOrNull { s ->
                 runCatching {
                     val o = s.data().parseAs<JsonElement>().jsonObject
                     if (o["@type"]?.jsonPrimitive?.content == "ImageGallery") o["description"]?.jsonPrimitive?.content else null
                 }.getOrNull()
+            }
+            val videos = doc.select("video source[src]").size
+            manga.description = if (videos > 0) {
+                "▶ 含 $videos 段视频：点「在 WebView 中打开」直接播放（家里网络）" + (desc?.let { "\n\n$it" } ?: "")
+            } else {
+                desc
             }
             manga.status = SManga.Status.COMPLETED
             manga.updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
@@ -167,7 +168,6 @@ abstract class Meizice : KeiSource() {
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        if (chapter.url == TEST_URL) return listOf("clip2.webp", "clip2.gif").mapIndexed { i, f -> Page(i, imageUrl = "$TEST_BASE/$f") }
         val first = client.get(baseUrl + chapter.url, Fetch.DOCUMENT).asJsoup()
         val last = first.select("a[data-page]").mapNotNull { it.attr("data-page").toIntOrNull() }.maxOrNull() ?: 1
         val urls = LinkedHashSet<String>()
@@ -189,9 +189,7 @@ abstract class Meizice : KeiSource() {
     companion object {
         private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         private const val ARTICLE = "article.excerpt[data-content-kind=album]"
-        private const val TEST_URL = "/__mx_anim_test__/"
-        // Home NAS (TrueNAS 70, fs service /statics); LAN only.
-        private const val TEST_BASE = "http://192.168.10.70:8080/statics/mangax-test"
+        private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
 
         /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
         private const val HOT_CHUNK = 6
