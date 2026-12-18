@@ -232,7 +232,7 @@ abstract class EHCosplay : KeiSource() {
     )
 
     companion object {
-        private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
+        private const val MANGAX_PLAYER = "https://mangax.agent.kiyor.me/v"
         private const val UPLOADER = "uploader:"
 
         /** "uploader:<name>" from the row / #gdn link; kept with its prefix so tapping it searches that uploader. */

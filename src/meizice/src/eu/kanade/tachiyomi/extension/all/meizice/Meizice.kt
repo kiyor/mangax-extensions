@@ -207,7 +207,7 @@ abstract class Meizice : KeiSource() {
             val rest = title.substring(0, m.range.first).trim()
             return if (rest.isEmpty()) title else "${m.groupValues[1]} $rest"
         }
-        private const val MANGAX_PLAYER = "http://192.168.10.52:8795/v"
+        private const val MANGAX_PLAYER = "https://mangax.agent.kiyor.me/v"
 
         /** /sort/new/ pages (16 sets, ~1–3 days each) re-ranked per 热门 page. */
         private const val HOT_CHUNK = 6
